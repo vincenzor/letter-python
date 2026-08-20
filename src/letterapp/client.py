@@ -8,6 +8,10 @@ Two modes, mirroring @letterapp/node:
   client as a context manager) before the process exits so nothing is lost.
 - Serverless (Lambda, Cloud Functions): pass ``flush_at=1`` and call
   ``flush()`` at the end of each invocation, since there is no background time.
+
+``send`` (transactional email) sits outside that machinery: it always performs
+the request and returns the result. Batching a password reset would be a bug,
+not an optimization.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 __all__ = ["Letter", "LetterError"]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 DEFAULT_BASE_URL = "https://api.letter.app"
 
@@ -34,17 +38,29 @@ Timestamp = Union[datetime, date, str]
 
 
 class LetterError(Exception):
-    """Raised for client misconfiguration and non-retryable API errors."""
+    """Raised for client misconfiguration and non-retryable API errors.
+
+    ``code`` is the API's machine-readable error code (``bad_request``,
+    ``forbidden``, ...). ``reason`` is the finer-grained cause when a send was
+    refused (``suppressed``, ``account_suspended``, ``email_quota_exceeded``,
+    ``daily_cap``, ``billing_required``, ``provider_rejected``), which is what
+    tells "this one recipient is unreachable" apart from "our account is
+    blocked".
+    """
 
     def __init__(
         self,
         message: str,
         status: Optional[int] = None,
         body: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.body = body
+        error = (payload or {}).get("error") or {}
+        self.code: Optional[str] = error.get("code")
+        self.reason: Optional[str] = error.get("reason")
 
 
 class Letter:
@@ -141,6 +157,64 @@ class Letter:
             _serialize_track(user_id, event, properties, timestamp, message_id)
         )
 
+    def send(
+        self,
+        to: str,
+        subject: str,
+        html: Optional[str] = None,
+        text: Optional[str] = None,
+        from_email: Optional[str] = None,
+        from_name: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        tag: Optional[str] = None,
+        metadata: Optional[Dict[str, str]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send one transactional email and return the result.
+
+        Never queued: the call performs the request and returns once the
+        provider has accepted the message. The returned dict carries ``id``,
+        ``messageId``, ``status`` and ``replayed``.
+
+        Supply ``idempotency_key`` whenever the call can be retried (a queue
+        worker, a webhook handler): a replay returns the original send rather
+        than mailing the recipient twice, and it is what makes retrying a 5xx
+        safe. Without one, this method does not retry, because a duplicate
+        email is worse than a failed one.
+
+        ``from_email`` is named for the ``from`` keyword; it maps to the API's
+        ``from`` field and must be on a verified sending domain.
+        """
+        if not to:
+            raise LetterError("send: to is required")
+        if not subject:
+            raise LetterError("send: subject is required")
+        if not html and not text:
+            raise LetterError("send: provide html, text, or both")
+
+        body: Dict[str, Any] = {"to": to, "subject": subject}
+        for key, value in (
+            ("html", html),
+            ("text", text),
+            ("from", from_email),
+            ("fromName", from_name),
+            ("replyTo", reply_to),
+            ("headers", headers),
+            ("tag", tag),
+            ("metadata", metadata),
+            ("idempotencyKey", idempotency_key),
+        ):
+            if value is not None:
+                body[key] = value
+
+        result = self._request(
+            "/v1/send",
+            body,
+            max_retries=self.max_retries if idempotency_key else 0,
+        )
+        return result or {}
+
     def flush(self) -> None:
         """Send everything currently queued and wait for it to complete."""
         while True:
@@ -204,26 +278,37 @@ class Letter:
         except Exception as err:  # noqa: BLE001 - surfaced via on_error
             self.on_error(err)
 
-    def _request(self, path: str, body: Dict[str, Any]) -> None:
+    def _request(
+        self,
+        path: str,
+        body: Dict[str, Any],
+        max_retries: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """POST ``body`` to ``path``, returning the decoded JSON response.
+
+        ``max_retries`` defaults to the client setting. Callers pass 0 for
+        requests that are not replay-safe (see ``send``).
+        """
+        retries = self.max_retries if max_retries is None else max_retries
         data = json.dumps(body).encode("utf-8")
         url = f"{self.base_url}{path}"
         last_err: Optional[Exception] = None
 
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(retries + 1):
             try:
                 req = urllib.request.Request(url, data=data, method="POST")
                 req.add_header("Content-Type", "application/json")
                 req.add_header("Authorization", f"Bearer {self.api_key}")
                 req.add_header("User-Agent", f"letterapp-python/{__version__}")
-                with urllib.request.urlopen(req, timeout=self.timeout):
-                    return  # any 2xx (the API returns 202)
+                with urllib.request.urlopen(req, timeout=self.timeout) as res:
+                    return _decode_json(res.read())
             except urllib.error.HTTPError as err:
                 status = err.code
-                if status == 429 and attempt < self.max_retries:
+                if status == 429 and attempt < retries:
                     retry_after = _retry_after(err)
                     time.sleep(retry_after)
                     continue
-                if status >= 500 and attempt < self.max_retries:
+                if status >= 500 and attempt < retries:
                     time.sleep(_backoff(attempt))
                     continue
                 text = ""
@@ -231,14 +316,17 @@ class Letter:
                     text = err.read().decode("utf-8")
                 except Exception:  # noqa: BLE001
                     pass
+                payload = _decode_json(text)
+                message = ((payload or {}).get("error") or {}).get("message")
                 raise LetterError(
-                    f"Request failed with {status}: {text or err.reason}",
+                    f"Request failed with {status}: {message or text or err.reason}",
                     status,
                     text,
+                    payload,
                 )
             except urllib.error.URLError as err:
                 last_err = LetterError(f"Network error: {err.reason}")
-                if attempt >= self.max_retries:
+                if attempt >= retries:
                     break
                 time.sleep(_backoff(attempt))
 
@@ -331,6 +419,18 @@ def _to_iso(value: Optional[Timestamp]) -> Optional[str]:
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     return str(value)
+
+
+def _decode_json(raw: Union[bytes, str, None]) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _new_message_id() -> str:

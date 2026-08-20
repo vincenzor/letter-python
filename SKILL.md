@@ -1,6 +1,6 @@
 ---
 name: letterapp-python
-description: Integrate letter.app (product email automation) into a Python app using the official letterapp SDK. Install with pip, read the API key from the environment, then identify users and track events so onboarding sequences can fire.
+description: Integrate letter.app (product email automation) into a Python app using the official letterapp SDK. Install with pip, read the API key from the environment, then identify users, track events so onboarding sequences can fire, and send transactional email.
 homepage: https://letter.app
 metadata: {"clawdbot":{"emoji":"✉️"}}
 ---
@@ -62,6 +62,15 @@ with Letter(api_key=os.environ["LETTER_API_KEY"]) as letter:
 
 # B2B: associate a user with an account/workspace.
 letter.group(user_id=uid, account_id=workspace.id, name=workspace.name)
+
+# Transactional email: sent immediately, never queued.
+letter.send(
+    to=user.email,
+    subject="Reset your password",
+    html=render_template("reset.html", token=token),
+    tag="password-reset",
+    idempotency_key=f"password-reset:{token}",
+)
 ```
 
 ---
@@ -78,6 +87,12 @@ letter.group(user_id=uid, account_id=workspace.id, name=workspace.name)
    identify and track line up to one contact.
 5. **base_url only for self-host/local.** Omit in production; it defaults to
    `https://api.letter.app`.
+6. **`send` is not queued and not affected by `flush_at`.** It performs the
+   request and returns the result. Pass an `idempotency_key` anywhere the call
+   can be retried; without one the SDK will not retry a `5xx`, because a
+   duplicate email is worse than a failed one.
+7. **`send` uses `from_email=`, not `from=`** (a Python keyword). It maps to
+   the API's `from` field and must be on a verified sending domain.
 
 ---
 
@@ -88,6 +103,12 @@ Letter(api_key, base_url=..., flush_at=50, flush_interval=0.1, max_retries=3, ti
 letter.identify(user_id, email=None, traits=None, timezone=None, timestamp=None, message_id=None)
 letter.group(user_id, account_id, name=None, traits=None, timestamp=None, message_id=None)
 letter.track(user_id, event, properties=None, timestamp=None, message_id=None)
+letter.send(to, subject, html=None, text=None, from_email=None, from_name=None,
+            reply_to=None, headers=None, tag=None, metadata=None, idempotency_key=None)
 letter.flush()
 letter.close()
 ```
+
+`LetterError` carries `.status`, `.code` and `.reason`. For sends, check
+`.reason == "suppressed"` to distinguish an unreachable recipient from an
+account-level block worth alerting on.

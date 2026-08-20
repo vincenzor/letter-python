@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "letterapp"
-version = "0.1.0"
-description = "Official Python client for letter.app - onboarding email drip campaigns. Auto-batching, retries, idempotency."
+version = "0.2.0"
+description = "Official Python client for letter.app - transactional email and onboarding drip campaigns. Auto-batching, retries, idempotency."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.8"
